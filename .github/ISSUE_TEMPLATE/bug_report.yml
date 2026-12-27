@@ -1,0 +1,69 @@
+name: Bug report
+description: A problem in the Citrus core. On a server, only when nothing but mikan or Citrus is installed on it.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > ⛔ **On a server, support only when nothing but mikan or Citrus itself is installed on it.**
+        > If the server also runs anything else (another panel such as 3x-ui, Marzban or Remnawave, Xray or sing-box, Amnezia, WireGuard, OpenVPN or Outline, websites, bots, other containers or services), there is no support.
+        >
+        > ⛔ **На сервере поддержка только если на нём нет ничего, кроме mikan или самого Citrus.**
+        > Если на сервере есть что-то ещё (другая панель вроде 3x-ui, Marzban или Remnawave, Xray или sing-box, Amnezia, WireGuard, OpenVPN или Outline, сайты, боты, другие контейнеры или сервисы), поддержки не будет.
+
+        Problems with the mikan panel, its nodes or subscriptions go to [mikan](https://github.com/Miroshka000/mikan/issues/new/choose). This tracker is for the core itself.
+  - type: checkboxes
+    id: ensure
+    attributes:
+      label: Before you submit
+      options:
+        - label: "**If Citrus runs on a server, nothing but mikan or Citrus is installed on it.** Otherwise there is no support. / **Если Citrus работает на сервере, на нём нет ничего, кроме mikan или Citrus.** Иначе поддержки не будет."
+          required: true
+        - label: I use the latest release or `main` build of **this repository**, not a fork or upstream mihomo.
+          required: true
+        - label: I searched the [existing issues](https://github.com/getmikan/Citrus/issues?q=is%3Aissue) and found nothing about this.
+          required: true
+        - label: I read the [documentation](https://getmikan.github.io/Citrus/en/) and the [configuration reference](https://github.com/getmikan/Citrus/blob/main/docs/config.yaml) and could not solve it.
+          required: true
+  - type: input
+    id: version
+    attributes:
+      label: Citrus version
+      description: "The output of `citrus -v`."
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Where Citrus runs
+      multiple: true
+      options:
+        - Server, inside mikan
+        - Server, on its own
+        - Linux desktop
+        - Windows
+        - macOS
+        - Android
+        - FreeBSD or OpenBSD
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Citrus config
+      description: "The configuration without secrets: remove server addresses, passwords, UUIDs and keys. Not needed when Citrus runs inside mikan."
+      render: yaml
+  - type: textarea
+    id: log
+    attributes:
+      label: Citrus log
+      description: "The log with `log-level: debug`."
+      render: shell
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true

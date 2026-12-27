@@ -1,0 +1,307 @@
+package sing_hysteria2
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"strings"
+	"time"
+
+	"github.com/metacubex/mihomo/adapter/inbound"
+	"github.com/metacubex/mihomo/common/net/fanin"
+	"github.com/metacubex/mihomo/common/sockopt"
+	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/ech"
+	"github.com/metacubex/mihomo/component/resolver"
+	C "github.com/metacubex/mihomo/constant"
+	LC "github.com/metacubex/mihomo/listener/config"
+	"github.com/metacubex/mihomo/listener/inner"
+	"github.com/metacubex/mihomo/listener/sing"
+	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/ntp"
+	"github.com/metacubex/mihomo/transport/tuic/common"
+
+	"github.com/metacubex/http"
+	"github.com/metacubex/quic-go"
+	"github.com/metacubex/sing-quic/hysteria2"
+	"github.com/metacubex/sing-quic/hysteria2/realm"
+	"github.com/metacubex/tls"
+)
+
+type Listener struct {
+	closed       bool
+	config       LC.Hysteria2Server
+	udpListeners []net.PacketConn
+	services     []*hysteria2.Service[string]
+}
+
+func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
+	var sl *Listener
+	var err error
+	if len(additions) == 0 {
+		additions = []inbound.Addition{
+			inbound.WithInName("DEFAULT-HYSTERIA2"),
+			inbound.WithSpecialRules(""),
+		}
+	}
+
+	h, err := sing.NewListenerHandler(sing.ListenerConfig{
+		Tunnel:    tunnel,
+		Type:      C.HYSTERIA2,
+		Additions: additions,
+		MuxOption: config.MuxOption,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	sl = &Listener{false, config, nil, nil}
+
+	tlsConfig := &tls.Config{
+		Time:       ntp.Now,
+		MinVersion: tls.VersionTLS13,
+	}
+	certLoader, err := ca.NewTLSKeyPairLoader(config.Certificate, config.PrivateKey)
+	if err != nil {
+		return nil, err
+	}
+	tlsConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return certLoader()
+	}
+	tlsConfig.ClientAuth = ca.ClientAuthTypeFromString(config.ClientAuthType)
+	if len(config.ClientAuthCert) > 0 {
+		if tlsConfig.ClientAuth == tls.NoClientCert {
+			tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
+		}
+	}
+	if tlsConfig.ClientAuth == tls.VerifyClientCertIfGiven || tlsConfig.ClientAuth == tls.RequireAndVerifyClientCert {
+		pool, err := ca.LoadCertificates(config.ClientAuthCert)
+		if err != nil {
+			return nil, err
+		}
+		tlsConfig.ClientCAs = pool
+	}
+
+	if config.EchKey != "" {
+		err = ech.LoadECHKey(config.EchKey, tlsConfig)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(config.ALPN) > 0 {
+		tlsConfig.NextProtos = config.ALPN
+	} else {
+		tlsConfig.NextProtos = []string{"h3"}
+	}
+
+	var salamanderPassword string
+	var geckoPassword string
+	var geckoMinPacketSize, geckoMaxPacketSize int
+	var webrtcEnabled bool
+	webrtcStrict := true
+	if config.ObfsStrict != nil {
+		webrtcStrict = *config.ObfsStrict
+	}
+	var webrtcObfsPassword string
+	smartBrutal := strings.EqualFold(config.CongestionController, "smart-brutal")
+	if len(config.Obfs) > 0 {
+		switch strings.ToLower(config.Obfs) {
+		case hysteria2.ObfsTypeSalamander:
+			if config.ObfsPassword == "" {
+				return nil, errors.New("missing obfs password")
+			}
+			salamanderPassword = config.ObfsPassword
+		case hysteria2.ObfsTypeGecko:
+			if config.ObfsPassword == "" {
+				return nil, errors.New("missing obfs password")
+			}
+			geckoPassword = config.ObfsPassword
+			geckoMinPacketSize = config.ObfsMinPacketSize
+			geckoMaxPacketSize = config.ObfsMaxPacketSize
+		case hysteria2.ObfsTypeWebRTC:
+			// Variant A: derive per-user STUN secrets from Hysteria2 passwords unless obfs-password is explicitly set.
+			webrtcEnabled = true
+			webrtcObfsPassword = config.ObfsPassword
+			smartBrutal = true
+		default:
+			return nil, fmt.Errorf("unknown obfs type: %s", config.Obfs)
+		}
+	}
+	masqueradeHandler, err := newMasqueradeHandler(config.Masquerade, config.MasqueradeSkipCertVerify, func(ctx context.Context, network, address string) (net.Conn, error) {
+		return inner.HandleTcp(tunnel, address, "")
+	})
+	if err != nil {
+		return nil, err
+	}
+	var realmOptions *realm.Options
+	if config.RealmOpts.Enable {
+		httpTLSClientConfig, err := ca.GetTLSConfig(ca.Option{
+			TLSConfig: &tls.Config{
+				ServerName:         config.RealmOpts.SNI,
+				InsecureSkipVerify: config.RealmOpts.SkipCertVerify,
+				NextProtos:         config.RealmOpts.ALPN,
+			},
+			Fingerprint:    config.RealmOpts.Fingerprint,
+			NameCertVerify: config.RealmOpts.NameCertVerify,
+			Certificate:    config.RealmOpts.Certificate,
+			PrivateKey:     config.RealmOpts.PrivateKey,
+		})
+		if err != nil {
+			return nil, err
+		}
+		realmOptions = &realm.Options{
+			ServerURL:   config.RealmOpts.ServerURL,
+			Token:       config.RealmOpts.Token,
+			RealmID:     config.RealmOpts.RealmID,
+			STUNServers: config.RealmOpts.STUNServers,
+			HTTPClient: &http.Client{Transport: &http.Transport{
+				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+					return inner.HandleTcp(tunnel, address, config.RealmOpts.Proxy)
+				},
+				TLSClientConfig: httpTLSClientConfig,
+				// from http.DefaultTransport
+				ForceAttemptHTTP2:     true,
+				MaxIdleConns:          100,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+			}},
+			Resolver: func(ctx context.Context, host string, ipv4, ipv6 bool) ([]netip.Addr, error) {
+				if ipv4 && !ipv6 {
+					return resolver.LookupIPv4WithResolver(ctx, host, resolver.ProxyServerHostResolver)
+				} else if ipv6 && !ipv4 {
+					return resolver.LookupIPv6WithResolver(ctx, host, resolver.ProxyServerHostResolver)
+				}
+				return resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver)
+			},
+			Logger: log.SingLogger,
+		}
+	}
+
+	if config.UdpMTU == 0 {
+		// "1200" from quic-go's MaxDatagramSize
+		// "-3" from quic-go's DatagramFrame.MaxDataLen
+		config.UdpMTU = 1200 - 3
+	}
+
+	quicConfig := &quic.Config{
+		InitialStreamReceiveWindow:     config.InitialStreamReceiveWindow,
+		MaxStreamReceiveWindow:         config.MaxStreamReceiveWindow,
+		InitialConnectionReceiveWindow: config.InitialConnectionReceiveWindow,
+		MaxConnectionReceiveWindow:     config.MaxConnectionReceiveWindow,
+	}
+
+	masqueradeHandler = authEventHandler(masqueradeHandler, utils.StringToBps(config.Down), config.IgnoreClientBandwidth)
+
+	service, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
+		Context:               context.Background(),
+		Logger:                log.SingLogger,
+		SendBPS:               utils.StringToBps(config.Up),
+		ReceiveBPS:            utils.StringToBps(config.Down),
+		SalamanderPassword:    salamanderPassword,
+		GeckoPassword:         geckoPassword,
+		GeckoMinPacketSize:    geckoMinPacketSize,
+		GeckoMaxPacketSize:    geckoMaxPacketSize,
+		WebRTCEnabled:         webrtcEnabled,
+		WebRTCStrict:          webrtcStrict,
+		WebRTCObfsPassword:    webrtcObfsPassword,
+		SmartBrutal:           smartBrutal,
+		TLSConfig:             tlsConfig,
+		QUICConfig:            quicConfig,
+		IgnoreClientBandwidth: config.IgnoreClientBandwidth,
+		UDPTimeout:            sing.UDPTimeout,
+		Handler:               h,
+		MasqueradeHandler:     masqueradeHandler,
+		UdpMTU:                config.UdpMTU,
+		RealmOptions:          realmOptions,
+		SetBBRCongestion: func(quicConn *quic.Conn) {
+			common.SetCongestionController(quicConn, "bbr", config.CWND, config.BBRProfile)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	userNameList := make([]string, 0, len(config.Users))
+	userPasswordList := make([]string, 0, len(config.Users))
+	for name, password := range config.Users {
+		userNameList = append(userNameList, name)
+		userPasswordList = append(userPasswordList, password)
+	}
+	service.UpdateUsers(userNameList, userPasswordList)
+
+	// One QUIC server per host: the ports of a range share it, so a client
+	// that hops ports keeps its connection. The realm's hole punching needs
+	// the *net.UDPConn of a port (and its clients cannot hop), so with a
+	// realm every port keeps its own server.
+	listen := fanin.Listen
+	if realmOptions != nil {
+		listen = fanin.ListenEach
+	}
+	udpListeners, err := listen(context.Background(), lc, config.Listen, reuseUDPAddr)
+	if err != nil {
+		return nil, err
+	}
+	sl.udpListeners = udpListeners
+	for _, ul := range udpListeners {
+		ul := ul
+		_service := *service
+		service := &_service // make a copy
+
+		if realmOptions != nil {
+			// registering with the realm waits for the realm server
+			sl.services = append(sl.services, service)
+			go func() {
+				_ = service.Start(ul)
+			}()
+			continue
+		}
+		// Start only opens the QUIC listener: run it here, so that Close
+		// does not race with it and an error is not lost
+		if err := service.Start(ul); err != nil {
+			_ = sl.Close()
+			return nil, err
+		}
+		sl.services = append(sl.services, service)
+	}
+
+	return sl, nil
+}
+
+func (l *Listener) Close() error {
+	l.closed = true
+	var retErr error
+	for _, service := range l.services {
+		err := service.Close()
+		if err != nil {
+			retErr = err
+		}
+	}
+	for _, lis := range l.udpListeners {
+		err := lis.Close()
+		if err != nil {
+			retErr = err
+		}
+	}
+	return retErr
+}
+
+func reuseUDPAddr(pc net.PacketConn) {
+	if err := sockopt.UDPReuseaddr(pc); err != nil {
+		log.Warnln("Failed to Reuse UDP Address: %s", err)
+	}
+}
+
+func (l *Listener) Config() string {
+	return l.config.String()
+}
+
+func (l *Listener) AddrList() (addrList []net.Addr) {
+	for _, lis := range l.udpListeners {
+		addrList = append(addrList, fanin.LocalAddrs(lis)...)
+	}
+	return
+}

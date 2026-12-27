@@ -1,0 +1,26 @@
+name: Feature request
+description: An idea for the Citrus core
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: checkboxes
+    id: ensure
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the [existing issues](https://github.com/getmikan/Citrus/issues?q=is%3Aissue) and found nothing like this.
+          required: true
+        - label: I read the [documentation](https://getmikan.github.io/Citrus/en/) and Citrus cannot do this yet.
+          required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What you want to do, why, and what Citrus does now.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Possible solution
+      description: Optional. How it could work or be built.
