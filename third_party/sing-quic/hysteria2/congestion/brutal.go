@@ -115,6 +115,9 @@ func (b *BrutalSender) OnCongestionEvent(number congestion.PacketNumber, lostByt
 func (b *BrutalSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, eventTime monotime.Time, ackedPackets []congestion.AckedPacketInfo, lostPackets []congestion.LostPacketInfo) {
 	currentTimestamp := int64(time.Duration(eventTime) / time.Second)
 	slot := currentTimestamp % pktInfoSlotCount
+	if slot < 0 {
+		slot += pktInfoSlotCount
+	}
 	if b.pktInfoSlots[slot].Timestamp == currentTimestamp {
 		b.pktInfoSlots[slot].LossCount += uint64(len(lostPackets))
 		b.pktInfoSlots[slot].AckCount += uint64(len(ackedPackets))
