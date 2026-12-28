@@ -225,9 +225,15 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	}
 
 	if option.UdpMTU == 0 {
-		// "1200" from quic-go's MaxDatagramSize
-		// "-3" from quic-go's DatagramFrame.MaxDataLen
-		option.UdpMTU = 1200 - 3
+		if webrtcSecret != "" {
+			// Reserve extra headroom for RFC 7983 WebRTC framing (RTP + RFC 5285 ext + VP8 + SRTP GCM tag = +47B)
+			// plus outer IP/UDP overhead so datagrams avoid silent PMTUD blackholes on PPPoE/LTE/NAT paths.
+			option.UdpMTU = 1120
+		} else {
+			// "1200" from quic-go's MaxDatagramSize
+			// "-3" from quic-go's DatagramFrame.MaxDataLen
+			option.UdpMTU = 1200 - 3
+		}
 	}
 
 	quicConfig := &quic.Config{
@@ -263,7 +269,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 				return nil, nil, err
 			}
 			// sing-quic picks DisablePathMTUDiscovery by OS and overwrites ours, so it is applied here
-			if option.DisableMTUDiscovery && !cfg.DisablePathMTUDiscovery {
+			if (option.DisableMTUDiscovery || webrtcSecret != "") && !cfg.DisablePathMTUDiscovery {
 				cfg = cfg.Clone()
 				cfg.DisablePathMTUDiscovery = true
 			}

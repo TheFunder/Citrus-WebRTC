@@ -97,7 +97,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if options.QUICConfig != nil {
 		quicConfig = options.QUICConfig
 	}
-	quicConfig.DisablePathMTUDiscovery = !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin")
+	quicConfig.DisablePathMTUDiscovery = options.WebRTCSecret != "" || !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin")
 	quicConfig.EnableDatagrams = !options.UDPDisabled
 	if quicConfig.InitialStreamReceiveWindow == 0 {
 		quicConfig.InitialStreamReceiveWindow = DefaultStreamReceiveWindow

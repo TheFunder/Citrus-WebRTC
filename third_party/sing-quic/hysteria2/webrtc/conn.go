@@ -3426,7 +3426,6 @@ func (c *ClientPacketConn) getICEUsername() string {
 // Generates fresh SSRCs, randomizes sequence numbers and timestamps so DPI sees a new call session.
 func (c *ClientPacketConn) RotateSession() {
 	c.sessionMu.Lock()
-	defer c.sessionMu.Unlock()
 
 	var jitterByte [1]byte
 	_, _ = rand.Read(jitterByte[:])
@@ -3441,6 +3440,30 @@ func (c *ClientPacketConn) RotateSession() {
 	c.sessionStarted = c.now()
 	// Next rotation with persona-tuned jitter
 	c.rotationInterval = c.media.persona.nextRotationInterval(jitterByte[0])
+	iceUser := c.iceUsername
+	prevUser := c.prevICEUsername
+	icePri := c.icePriority
+	iceCtrl := c.iceControlling
+	c.sessionMu.Unlock()
+
+	// Re-register the rotated ICE username with the server so subsequent NAT rebindings
+	// or backup port hops can still match this established session in userSessions.
+	if atomic.LoadUint32(&c.dtlsReady) == 1 && c.srtp.Load() != nil {
+		c.remoteAddrMu.RLock()
+		rAddr := c.remoteAddr
+		c.remoteAddrMu.RUnlock()
+		target := c.applyBackupAddr(rAddr)
+		if target != nil && c.ctx.Err() == nil {
+			if prevUser != "" && prevUser != iceUser {
+				if req, err := buildSTUNBindingRequestWithICE(prevUser, c.stunSecret, icePri, iceCtrl); err == nil {
+					_, _ = c.Conn.WriteTo(req, target)
+				}
+			}
+			if req, err := buildSTUNBindingRequestWithICE(iceUser, c.stunSecret, icePri, iceCtrl); err == nil {
+				_, _ = c.Conn.WriteTo(req, target)
+			}
+		}
+	}
 }
 
 func (c *ClientPacketConn) keepaliveWorker() {
@@ -3585,7 +3608,7 @@ func (c *ClientPacketConn) keepaliveWorker() {
 					twccPkt, srPkt = c.sched.popScheduledControl(&c.media, now, isActive, pair.tx)
 				}
 				c.keySwapMu.RUnlock()
-				if err := writeControlPair(c.Conn, rAddr, twccPkt, srPkt); errors.Is(err, net.ErrClosed) {
+				if err := writeControlPair(c.Conn, c.applyBackupAddr(rAddr), twccPkt, srPkt); errors.Is(err, net.ErrClosed) {
 					return
 				}
 			}
@@ -3731,7 +3754,7 @@ func (c *ClientPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) 
 
 			c.readMutex.Unlock()
 			if len(dynTWCC) > 0 {
-				_, _ = c.Conn.WriteTo(dynTWCC, addr)
+				_, _ = c.Conn.WriteTo(dynTWCC, c.applyBackupAddr(addr))
 			}
 			if payloadLen > 0 {
 				return payloadLen, addr, nil
@@ -3877,13 +3900,14 @@ func (c *ClientPacketConn) ensureConnected(addr net.Addr) error {
 			c.sessionMu.Unlock()
 			// If RotateSession ran just before this hop, migrate with the previously
 			// registered username first, then rebind the session to the rotated username.
+			targetAddr := c.applyBackupAddr(addr)
 			if prevUser != "" && prevUser != iceUser {
 				if req, err := buildSTUNBindingRequestWithICE(prevUser, c.stunSecret, icePri, iceCtrl); err == nil {
-					_, _ = c.Conn.WriteTo(req, addr)
+					_, _ = c.Conn.WriteTo(req, targetAddr)
 				}
 			}
 			if req, err := buildSTUNBindingRequestWithICE(iceUser, c.stunSecret, icePri, iceCtrl); err == nil {
-				_, _ = c.Conn.WriteTo(req, addr)
+				_, _ = c.Conn.WriteTo(req, targetAddr)
 			}
 		}
 		return nil

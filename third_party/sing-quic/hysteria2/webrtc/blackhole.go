@@ -14,7 +14,7 @@ const (
 	// DefaultSilentBlackholeThreshold is how long an actively sending client
 	// can go without any authenticated inbound packet (STUN/SRTCP/SRTP)
 	// before assuming the current 5-tuple or port is silently dropped.
-	DefaultSilentBlackholeThreshold = 4 * time.Second
+	DefaultSilentBlackholeThreshold = 8 * time.Second
 
 	// DefaultBlackholeHopCooldown prevents rapid port thrashing during outages.
 	DefaultBlackholeHopCooldown = 8 * time.Second

@@ -48,12 +48,16 @@ func TestIsSilentBlackhole(t *testing.T) {
 	if isSilentBlackhole(now, now-int64(100*time.Millisecond), now-int64(1*time.Second), 0, thr, cd) {
 		t.Fatal("should not trigger when inbound traffic is recent")
 	}
-	// Silent blackhole: sending recently, no inbound for 5s.
-	if !isSilentBlackhole(now, now-int64(100*time.Millisecond), now-int64(5*time.Second), 0, thr, cd) {
+	// Brief 5s stall below 8s threshold should not trigger a backup port hop.
+	if isSilentBlackhole(now, now-int64(100*time.Millisecond), now-int64(5*time.Second), 0, thr, cd) {
+		t.Fatal("should not trigger before 8s threshold")
+	}
+	// Silent blackhole: sending recently, no inbound for 9s.
+	if !isSilentBlackhole(now, now-int64(100*time.Millisecond), now-int64(9*time.Second), 0, thr, cd) {
 		t.Fatal("expected blackhole trigger")
 	}
 	// Cooldown active.
-	if isSilentBlackhole(now, now-int64(100*time.Millisecond), now-int64(5*time.Second), now-int64(2*time.Second), thr, cd) {
+	if isSilentBlackhole(now, now-int64(100*time.Millisecond), now-int64(9*time.Second), now-int64(2*time.Second), thr, cd) {
 		t.Fatal("should respect cooldown")
 	}
 }
